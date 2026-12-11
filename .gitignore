@@ -1,0 +1,22 @@
+node_modules/
+.env
+.env.*
+!.env.example
+
+session/
+session2/
+accounts/
+device2-session/
+
+backups/
+*.log
+npm-debug.log*
+.DS_Store
+
+# Local source backups
+*.backup
+*.before-*
+*.pair-backup
+
+# Additional local backups
+*.safe-*
