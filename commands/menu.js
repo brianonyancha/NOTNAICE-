@@ -23,6 +23,24 @@ function getMenu() {
 ┃ ${p}support
 ╰━━━━━━━━━━━━━━━━━━╯
 
+╭━━〔 AI ASSISTANT 〕━━╮
+┃ ${p}ai <question>
+┃ ${p}ask <question>
+┃ ${p}chat <question>
+╰━━━━━━━━━━━━━━━━━━╯
+
+╭━━〔 STICKER TOOLS 〕━━╮
+┃ ${p}sticker
+┃ ${p}s
+┃ ${p}take Pack Name | Author
+┃ ${p}toimg
+╰━━━━━━━━━━━━━━━━━━╯
+
+╭━━〔 MEDIA TOOLS 〕━━╮
+┃ ${p}download <direct link>
+┃ ${p}dl <direct link>
+╰━━━━━━━━━━━━━━━━━━╯
+
 ╭━━〔 GROUP MANAGEMENT 〕━━╮
 ┃ ${p}kick
 ┃ ${p}add
@@ -37,6 +55,8 @@ function getMenu() {
 ┃ ${p}revoke
 ┃ ${p}close
 ┃ ${p}open
+┃ ${p}welcome on/off
+┃ ${p}goodbye on/off
 ╰━━━━━━━━━━━━━━━━━━━━━━╯
 
 ╭━━〔 FUN & ENTERTAINMENT 〕━━╮
@@ -70,6 +90,16 @@ function getMenu() {
 ┃ ${p}memory
 ┃ ${p}cpu
 ╰━━━━━━━━━━━━━━━━━━━━━━╯
+
+╭━━〔 STATUS AUTOMATION 〕━━╮
+┃ ${p}autostatus on
+┃ ${p}autostatus off
+┃ ${p}autostatus status
+╰━━━━━━━━━━━━━━━━━━━━━━╯
+
+╭━━〔 BROADCAST 〕━━╮
+┃ ${p}broadcast confirm <message>
+╰━━━━━━━━━━━━━━━━━━╯
 
 ╭━━〔 VIEW-ONCE PRIVACY 〕━━╮
 ┃ ${p}vv

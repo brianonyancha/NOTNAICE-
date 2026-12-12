@@ -20,3 +20,10 @@ npm-debug.log*
 
 # Additional local backups
 *.safe-*
+
+# Private NOTNAICE account settings
+status-settings.json
+
+# Temporary update scripts and source backups
+index.js.backup-*
+update_*.js

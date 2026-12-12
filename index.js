@@ -3,11 +3,13 @@ const makeWASocket = baileys.default;
 const { useMultiFileAuthState, DisconnectReason } = baileys;
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
 
 const settings = require('./settings');
-const handleMessage = require('./handlers/message');
+const routeMessage = require('./handlers/router');
+const { attachUpgradeEvents } = require('./lib/upgrade');
 
 const SESSION_FOLDER = './session2';
 const ACCOUNTS_DIR = './accounts';
@@ -17,6 +19,7 @@ const accountSockets = new Map();
 const startingAccounts = new Set();
 const intentionalLogout = new Set();
 const pairingJobs = new Map();
+const pendingRemovals = new Map();
 
 function digits(value = '') {
   return value.split('@')[0].split(':')[0].replace(/\D/g, '');
@@ -37,6 +40,97 @@ function getMode() {
 
 function saveMode(mode) {
   fs.writeFileSync(MODE_FILE, JSON.stringify({ mode }, null, 2));
+}
+
+const STATUS_SETTINGS_FILE = './status-settings.json';
+
+function getStatusSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(STATUS_SETTINGS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function isAutoStatusEnabled(sock) {
+  const number = digits(sock.user?.id || '');
+  if (!number) return true;
+  return getStatusSettings()[number] !== false;
+}
+
+function setAutoStatusEnabled(sock, enabled) {
+  const number = digits(sock.user?.id || '');
+  if (!number) throw new Error('Connected account number unavailable');
+
+  const data = getStatusSettings();
+  data[number] = enabled;
+  fs.writeFileSync(STATUS_SETTINGS_FILE, JSON.stringify(data, null, 2));
+}
+
+async function handleAutoStatusCommand(sock, message) {
+  if (!message?.message) return false;
+
+  const text = getText(message);
+  const prefix = settings.prefix || '.';
+
+  if (!text.startsWith(prefix)) return false;
+
+  const parts = text.slice(prefix.length).trim().split(/\s+/);
+  const command = (parts.shift() || '').toLowerCase();
+
+  if (command !== 'autostatus') return false;
+
+  // Only the WhatsApp account connected to this socket may control itself.
+  // Ignore commands received from other WhatsApp accounts.
+  if (message.key?.fromMe !== true) return true;
+
+  const jid = message.key.remoteJid;
+  const choice = (parts[0] || '').toLowerCase();
+  const number = digits(sock.user?.id || '');
+
+  if (!number) {
+    await sock.sendMessage(jid, {
+      text: '❌ Could not identify this connected account.'
+    }, { quoted: message });
+    return true;
+  }
+
+  if (choice === 'on') {
+    setAutoStatusEnabled(sock, true);
+    await sock.sendMessage(jid, {
+      text: `✅ Automatic status viewing is ON for +${number}.`
+    }, { quoted: message });
+  } else if (choice === 'off') {
+    setAutoStatusEnabled(sock, false);
+    await sock.sendMessage(jid, {
+      text: `⏸️ Automatic status viewing is OFF for +${number}.`
+    }, { quoted: message });
+  } else {
+    const enabled = isAutoStatusEnabled(sock);
+    await sock.sendMessage(jid, {
+      text: `📱 Account: +${number}\n👁️ Automatic status viewing: ${enabled ? 'ON' : 'OFF'}\n\nCommands:\n.autostatus on\n.autostatus off\n.autostatus`
+    }, { quoted: message });
+  }
+
+  return true;
+}
+async function handleStatusUpdate(sock, message) {
+  const key = message?.key;
+
+  if (key?.remoteJid !== 'status@broadcast') return false;
+  if (key.fromMe) return true;
+  if (!isAutoStatusEnabled(sock)) return true;
+
+  try {
+    await sock.readMessages([key]);
+    console.log(
+      `👁️ Status viewed by +${digits(sock.user?.id || '')}`
+    );
+  } catch (error) {
+    console.error('Status viewing error:', error.message);
+  }
+
+  return true;
 }
 
 function getText(message) {
@@ -137,10 +231,37 @@ function attachAccountEvents(sock, number) {
       console.log(`⚠️ Account +${number} disconnected:`, code);
 
       accountSockets.delete(number);
+      const isMainAccount =
+        digits(number) === digits(settings.ownerNumber);
+
+      const permanentlyLoggedOut =
+        Number(code) === 401 ||
+        Number(code) === Number(DisconnectReason.loggedOut);
+
+      if (permanentlyLoggedOut && !isMainAccount) {
+        const folder = accountFolder(number);
+
+        try {
+          fs.rmSync(folder, {
+            recursive: true,
+            force: true
+          });
+
+          console.log(
+            `🧹 Permanently logged-out secondary account +${number} removed with its session.`
+          );
+        } catch (cleanupError) {
+          console.error(
+            `Could not remove session for +${number}:`,
+            cleanupError
+          );
+        }
+      }
+
 
       if (
         !intentionalLogout.has(number) &&
-        code !== DisconnectReason.loggedOut &&
+        !permanentlyLoggedOut &&
         sock.authState?.creds?.registered
       ) {
         console.log(`🔄 Reconnecting +${number} in 5 seconds...`);
@@ -157,8 +278,42 @@ function attachAccountEvents(sock, number) {
 
     for (const message of messages) {
       try {
+        if (await handleStatusUpdate(sock, message)) continue;
+        if (await handleAutoStatusCommand(sock, message)) continue;
         if (!message.message) continue;
-        await handleMessage(sock, message);
+
+        const incomingText = getText(message);
+        const prefix = settings.prefix || '.';
+        const adminOnlyCommands = [
+          'pair', 'pairqr', 'unpair', 'removeaccount',
+          'confirmremove', 'cancelremove', 'accountstatus',
+          'accounts', 'public', 'private'
+        ];
+
+        if (incomingText.startsWith(prefix)) {
+          const parts = incomingText.slice(prefix.length).trim().split(/\s+/);
+          const command = (parts.shift() || '').toLowerCase();
+
+          if (adminOnlyCommands.includes(command)) {
+            const senderJid = message.key.participant ||
+              (message.key.fromMe ? sock.user?.id : message.key.remoteJid);
+            const senderNumber = digits(senderJid || '');
+            const ownerNumber = digits(settings.ownerNumber);
+
+            await sock.sendMessage(
+              message.key.remoteJid,
+              {
+                text: senderNumber === ownerNumber
+                  ? '🔐 Please use the main NOTNAICE account for management commands.'
+                  : '⛔ Only the main NOTNAICE administrator can use this command.'
+              },
+              { quoted: message }
+            );
+            continue;
+          }
+        }
+
+        await routeMessage(sock, message);
       } catch (error) {
         console.error(`Message error on +${number}:`, error);
       }
@@ -306,6 +461,200 @@ async function pairAccount(number, notifyAdmin) {
   }
 }
 
+
+async function pairAccountQR(number, notifyAdmin) {
+  if (accountSockets.has(number)) return { status: 'already' };
+  if (startingAccounts.has(number)) return { status: 'busy' };
+
+  startingAccounts.add(number);
+
+  let sock;
+  let job;
+
+  try {
+    const folder = accountFolder(number);
+    fs.mkdirSync(folder, { recursive: true });
+
+    const { state, saveCreds } = await useMultiFileAuthState(folder);
+
+    if (state.creds.registered) {
+      await startSavedAccount(number);
+      return { status: 'already' };
+    }
+
+    sock = createAccountSocket(state, saveCreds, number);
+
+    let timer;
+    let qrCount = 0;
+    let firstSettled = false;
+    let resolveFirst;
+    let rejectFirst;
+
+    const firstQR = new Promise((resolve, reject) => {
+      resolveFirst = resolve;
+      rejectFirst = reject;
+    });
+
+    function settleFirst(error, result) {
+      if (firstSettled) return;
+      firstSettled = true;
+      if (error) rejectFirst(error);
+      else resolveFirst(result);
+    }
+
+    job = { stopped: false, cleanup: null };
+    pairingJobs.set(number, job);
+
+    function cleanup() {
+      if (timer) clearTimeout(timer);
+      sock.ev.off('connection.update', listener);
+
+      if (pairingJobs.get(number) === job) {
+        pairingJobs.delete(number);
+      }
+    }
+
+    job.cleanup = cleanup;
+
+    const listener = async update => {
+      if (update.qr && !job.stopped) {
+        try {
+          qrCount++;
+
+          const image = await QRCode.toBuffer(update.qr, {
+            type: 'png',
+            width: 500,
+            margin: 3
+          });
+
+          if (job.stopped) return;
+
+          await notifyAdmin(image, qrCount, null, 'qr');
+
+          settleFirst(null, { status: 'generated' });
+        } catch (error) {
+          settleFirst(error);
+          console.error('QR image generation/send error:', error);
+        }
+      }
+
+      if (update.connection === 'open') {
+        cleanup();
+
+        const linkedNumber = digits(sock.user?.id);
+
+        if (linkedNumber !== number) {
+          job.stopped = true;
+          accountSockets.delete(number);
+          intentionalLogout.add(number);
+
+          try {
+            await sock.logout();
+          } catch (error) {
+            console.error('Could not log out mismatched QR account:', error);
+          }
+
+          fs.rmSync(folder, { recursive: true, force: true });
+          intentionalLogout.delete(number);
+
+          const error = new Error(
+            'The QR code was scanned by a different number. Expected +' +
+            number + ', but received +' + (linkedNumber || 'unknown') +
+            '. The mismatched session was removed.'
+          );
+
+          settleFirst(error);
+          try {
+            await notifyAdmin(null, 0, error);
+          } catch {}
+          return;
+        }
+
+        settleFirst(null, { status: 'connected' });
+
+        try {
+          await notifyAdmin(null, 0, null, 'connected');
+        } catch (error) {
+          console.error('Could not send QR connection notice:', error);
+        }
+      }
+
+      if (update.connection === 'close') {
+        cleanup();
+
+        const error = new Error(
+          'QR pairing connection closed. Start .pairqr again if needed.'
+        );
+
+        settleFirst(error);
+
+        if (firstSettled && qrCount > 0) {
+          try {
+            await notifyAdmin(null, 0, error);
+          } catch {}
+        }
+      }
+    };
+
+    sock.ev.on('connection.update', listener);
+
+    timer = setTimeout(async () => {
+      if (job.stopped) return;
+
+      job.stopped = true;
+      cleanup();
+      accountSockets.delete(number);
+      intentionalLogout.add(number);
+
+      try {
+        sock.end(new Error('QR pairing timed out'));
+      } catch {}
+
+      setTimeout(() => intentionalLogout.delete(number), 10000);
+
+      const error = new Error(
+        'QR pairing expired after two minutes. Start .pairqr ' +
+        number + ' again.'
+      );
+
+      settleFirst(error);
+
+      try {
+        await notifyAdmin(null, 0, error);
+      } catch {}
+    }, 120000);
+
+    const result = await firstQR;
+
+    if (result.status === 'generated') {
+      return { status: 'generated' };
+    }
+
+    return result;
+
+  } catch (error) {
+    console.error(`QR pairing error for +${number}:`, error);
+
+    if (job?.cleanup) job.cleanup();
+
+    if (sock && !sock.user) {
+      accountSockets.delete(number);
+      intentionalLogout.add(number);
+
+      try {
+        sock.end(new Error('QR pairing failed'));
+      } catch {}
+
+      setTimeout(() => intentionalLogout.delete(number), 10000);
+    }
+
+    return { status: 'error', message: error.message };
+
+  } finally {
+    startingAccounts.delete(number);
+  }
+}
+
 async function startSavedAccount(number) {
   if (accountSockets.has(number)) return;
 
@@ -347,26 +696,48 @@ async function restoreAccounts() {
 }
 
 async function unpairAccount(number) {
-  const sock = accountSockets.get(number);
+  if (!validNumber(number)) return 'invalid';
+  if (number === digits(settings.ownerNumber)) return 'protected';
 
-  if (!sock) return 'not-connected';
+  const accountsRoot = path.resolve(ACCOUNTS_DIR);
+  const folder = path.resolve(ACCOUNTS_DIR, number);
+
+  if (!folder.startsWith(accountsRoot + path.sep)) return 'error';
+
+  const sock = accountSockets.get(number);
+  const job = pairingJobs.get(number);
+
+  if (!sock && !fs.existsSync(folder) && !job) return 'not-found';
+
+  intentionalLogout.add(number);
 
   try {
-    intentionalLogout.add(number);
+    if (job) {
+      job.stopped = true;
+      pairingJobs.delete(number);
+    }
 
-    await sock.logout();
+    if (sock) {
+      try {
+        await sock.logout();
+      } catch (error) {
+        console.log(
+          `⚠️ Remote logout failed for +${number}; continuing local cleanup.`,
+          error.message || error
+        );
+      }
+    }
 
     accountSockets.delete(number);
+    startingAccounts.delete(number);
 
-    const folder = accountFolder(number);
     fs.rmSync(folder, { recursive: true, force: true });
 
+    console.log(`🧹 Account +${number} removed by administrator.`);
     return 'removed';
-
   } catch (error) {
-    console.error(`Unpair error for +${number}:`, error);
+    console.error(`Account removal error for +${number}:`, error);
     return 'error';
-
   } finally {
     intentionalLogout.delete(number);
   }
@@ -388,6 +759,60 @@ function accountList() {
   );
 }
 
+function accountStatus() {
+  fs.mkdirSync(ACCOUNTS_DIR, { recursive: true });
+
+  const folders = fs.readdirSync(ACCOUNTS_DIR, {
+    withFileTypes: true
+  });
+
+  const validAccounts = [];
+  const invalidFolders = [];
+
+  for (const item of folders) {
+    if (!item.isDirectory()) continue;
+
+    if (!validNumber(item.name)) {
+      invalidFolders.push(item.name);
+      continue;
+    }
+
+    validAccounts.push(item.name);
+  }
+
+  const lines = [
+    '📊 NOTNAICE ACCOUNT STATUS',
+    '',
+    `👑 Admin: +${digits(settings.ownerNumber)}`,
+    ''
+  ];
+
+  if (!validAccounts.length) {
+    lines.push('No saved secondary accounts.');
+  } else {
+    for (const number of validAccounts) {
+      const connected = accountSockets.has(number);
+      lines.push(
+        `${connected ? '🟢 CONNECTED' : '🟡 SAVED / OFFLINE'}  +${number}`
+      );
+    }
+  }
+
+  lines.push('');
+  lines.push(`📱 Connected: ${validAccounts.filter(n => accountSockets.has(n)).length}`);
+  lines.push(`💾 Saved sessions: ${validAccounts.length}`);
+
+  if (invalidFolders.length) {
+    lines.push('');
+    lines.push('⚠️ Invalid account folders (not automatically deleted):');
+    for (const folder of invalidFolders) {
+      lines.push(`• ${folder}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
 async function handleMainMessage(sock, message) {
   if (!message.message) return;
 
@@ -404,11 +829,14 @@ async function handleMainMessage(sock, message) {
   const ownerNumber = digits(settings.ownerNumber);
   const botNumber = digits(sock.user?.id);
 
+  const senderJid = message.key.participant ||
+    (message.key.fromMe ? sock.user?.id : jid);
+
   const isOwner =
     botNumber === ownerNumber &&
-    message.key.fromMe === true;
+    digits(senderJid || '') === ownerNumber;
 
-  if (['pair', 'unpair', 'accounts', 'public', 'private'].includes(command)) {
+  if (['pair', 'pairqr', 'unpair', 'removeaccount', 'confirmremove', 'cancelremove', 'accountstatus', 'accounts', 'public', 'private'].includes(command)) {
     if (!isOwner) {
       await sock.sendMessage(jid, {
         text: '⛔ Only the main NOTNAICE administrator can use this command.'
@@ -497,28 +925,184 @@ async function handleMainMessage(sock, message) {
     return;
   }
 
-  if (command === 'unpair') {
+
+  if (command === 'pairqr') {
     const number = digits(parts[0] || '');
 
-    if (!validNumber(number) || number === ownerNumber) {
+    if (!validNumber(number)) {
       await sock.sendMessage(jid, {
-        text: '❌ Provide a valid additional account number.\nExample: .unpair 254768754633'
+        text: '❌ Invalid number.\\nExample: .pairqr 254768754633'
       });
       return;
     }
 
+    if (number === ownerNumber) {
+      await sock.sendMessage(jid, {
+        text: '❌ The administrator account cannot be paired as a secondary account.'
+      });
+      return;
+    }
+
+    await sock.sendMessage(jid, {
+      text:
+        `📸 Preparing QR pairing for +${number}...\\n\\n` +
+        'Open WhatsApp on that phone and go to Linked devices → Link a device.\\n' +
+        'Keep the QR image private and scan it only with the intended phone.'
+    });
+
+    const result = await pairAccountQR(number, async (qrBuffer, attempt, error, status) => {
+      if (status === 'connected') {
+        await sock.sendMessage(jid, {
+          text: `✅ QR pairing successful! +${number} is now connected to NOTNAICE.`
+        });
+        return;
+      }
+
+      if (error) {
+        await sock.sendMessage(jid, {
+          text: `⚠️ QR pairing for +${number} stopped.\\n${error.message}`
+        });
+        return;
+      }
+
+      if (qrBuffer) {
+        await sock.sendMessage(jid, {
+          image: qrBuffer,
+          mimetype: 'image/png',
+          caption:
+            `🔐 NOTNAICE QR PAIRING\\n\\n` +
+            `📱 Account: +${number}\\n` +
+            `♻️ QR refresh: ${attempt}\\n\\n` +
+            'Scan this QR from Linked devices on the intended phone.\\n' +
+            'Do not forward or share this QR image.'
+        });
+      }
+    });
+
+    if (result.status === 'generated') {
+      await sock.sendMessage(jid, {
+        text:
+          `📷 QR code sent for +${number}.\\n\\n` +
+          'Scan the latest QR image using WhatsApp → Linked devices → Link a device.'
+      });
+    } else if (result.status === 'already') {
+      await sock.sendMessage(jid, {
+        text: `ℹ️ +${number} is already registered or connected.`
+      });
+    } else if (result.status === 'busy') {
+      await sock.sendMessage(jid, {
+        text: `⏳ A pairing process for +${number} is already running.`
+      });
+    } else if (result.status === 'error') {
+      await sock.sendMessage(jid, {
+        text: `❌ Could not start QR pairing for +${number}. ${result.message || 'Check the Termux logs.'}`
+      });
+    }
+
+    return;
+  }
+
+  if (command === 'unpair' || command === 'removeaccount') {
+    const number = digits(parts[0] || '');
+
+    if (!validNumber(number) || number === ownerNumber) {
+      await sock.sendMessage(jid, {
+        text: '❌ Provide a valid secondary account number.\\nExample: .removeaccount 254768754633'
+      });
+      return;
+    }
+
+    if (
+      !accountSockets.has(number) &&
+      !fs.existsSync(accountFolder(number)) &&
+      !pairingJobs.has(number)
+    ) {
+      await sock.sendMessage(jid, {
+        text: `ℹ️ No saved or connected NOTNAICE session was found for +${number}.`
+      });
+      return;
+    }
+
+    pendingRemovals.set(jid, {
+      number,
+      expiresAt: Date.now() + 60000
+    });
+
+    await sock.sendMessage(jid, {
+      text:
+        `⚠️ ACCOUNT REMOVAL CONFIRMATION\\n\\n` +
+        `Account: +${number}\\n\\n` +
+        'This will remove its NOTNAICE session.\\n' +
+        'To proceed, send: .confirmremove\\n' +
+        'To cancel, send: .cancelremove\\n\\n' +
+        '⏳ This request expires in 60 seconds.'
+    });
+    return;
+  }
+
+  if (command === 'confirmremove') {
+    const pending = pendingRemovals.get(jid);
+
+    if (!pending) {
+      await sock.sendMessage(jid, {
+        text: 'ℹ️ No pending account removal. Send .removeaccount NUMBER first.'
+      });
+      return;
+    }
+
+    if (Date.now() > pending.expiresAt) {
+      pendingRemovals.delete(jid);
+      await sock.sendMessage(jid, {
+        text: '⌛ Removal confirmation expired. Request removal again if needed.'
+      });
+      return;
+    }
+
+    pendingRemovals.delete(jid);
+
+    const number = pending.number;
     const result = await unpairAccount(number);
 
     const replies = {
-      removed: `✅ Account +${number} has been disconnected from NOTNAICE.`,
-      'not-connected': `ℹ️ +${number} is not currently connected. If it is still linked, remove it from that phone's Linked devices.`,
-      error: `❌ Could not disconnect +${number}. Check Termux.`
+      removed:
+        `✅ Account +${number} has been removed from NOTNAICE.\\nIts local session folder has been deleted.`,
+      'not-found':
+        `ℹ️ No saved or connected session was found for +${number}.`,
+      protected:
+        '⛔ The main administrator account is protected.',
+      invalid:
+        '❌ Invalid account number.',
+      error:
+        `❌ Could not completely remove +${number}. Check the Termux logs.`
     };
 
     await sock.sendMessage(jid, {
-      text: replies[result] || '❌ Unpair failed.'
+      text: replies[result] || '❌ Account removal failed.'
     });
+    return;
+  }
 
+  if (command === 'cancelremove') {
+    if (!pendingRemovals.has(jid)) {
+      await sock.sendMessage(jid, {
+        text: 'ℹ️ There is no pending account removal to cancel.'
+      });
+      return;
+    }
+
+    const pending = pendingRemovals.get(jid);
+    pendingRemovals.delete(jid);
+
+    await sock.sendMessage(jid, {
+      text: `✅ Removal of +${pending.number} cancelled. The account was not deleted.`
+    });
+    return;
+  }
+
+  if (command === 'accountstatus') {
+    await sock.sendMessage(jid, {
+      text: accountStatus()
+    });
     return;
   }
 
@@ -542,14 +1126,7 @@ async function handleMainMessage(sock, message) {
     return;
   }
 
-  if (getMode() === 'private' && !isOwner) {
-    await sock.sendMessage(jid, {
-      text: '🔒 NOTNAICE is currently in PRIVATE mode.'
-    });
-    return;
-  }
-
-  await handleMessage(sock, message);
+  await routeMessage(sock, message);
 }
 
 async function startBot() {
@@ -568,7 +1145,9 @@ async function startBot() {
     browser: ['NOTNAICE', 'Chrome', '1.0.0']
   });
 
-  sock.ev.on('creds.update', saveCreds);
+  attachUpgradeEvents(sock);
+
+    sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', update => {
     const { connection, lastDisconnect, qr } = update;
@@ -612,6 +1191,8 @@ async function startBot() {
 
     for (const message of messages) {
       try {
+        if (await handleStatusUpdate(sock, message)) continue;
+        if (await handleAutoStatusCommand(sock, message)) continue;
         await handleMainMessage(sock, message);
       } catch (error) {
         console.error('❌ Main message error:', error);
